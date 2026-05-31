@@ -1,0 +1,316 @@
+"""
+Task service - business logic for task operations.
+"""
+from app.models.task import Task, TaskStatus, TaskPriority, TaskType
+from app.models.user import User
+from app.models.company import Company
+from app.models.category import Category
+from app.models.activity_log import ActivityLog
+from app.services.reward_service import check_and_award_reward
+from app.models.notification import Notification
+from beanie import PydanticObjectId
+from datetime import datetime
+from typing import Optional, List
+
+
+async def create_task(
+    work_description: str,
+    assigned_to: str,
+    created_by: str,
+    priority: str,
+    deadline: datetime,
+    task_type: str = "assigned",
+    company_id: Optional[str] = None,
+    recurring_task_id: Optional[PydanticObjectId] = None,
+    category_ids: Optional[List[str]] = None,
+    complexity: str = "medium",
+) -> Task:
+    """Create a new task."""
+    assigned_user = await User.get(PydanticObjectId(assigned_to))
+    creator_user = await User.get(PydanticObjectId(created_by))
+    company = await Company.get(PydanticObjectId(company_id)) if company_id else None
+
+    # Resolve categories
+    resolved_category_ids = []
+    resolved_category_names = []
+    if category_ids:
+        for cid in category_ids:
+            cat = await Category.get(PydanticObjectId(cid))
+            if cat:
+                resolved_category_ids.append(cat.id)
+                resolved_category_names.append(cat.name)
+
+    task = Task(
+        work_description=work_description,
+        assigned_to=PydanticObjectId(assigned_to),
+        assigned_to_name=assigned_user.name if assigned_user else "Unknown",
+        created_by=PydanticObjectId(created_by),
+        created_by_name=creator_user.name if creator_user else "Unknown",
+        priority=TaskPriority(priority),
+        complexity=complexity,
+        task_type=TaskType(task_type),
+        deadline=deadline,
+        company_id=PydanticObjectId(company_id) if company_id else None,
+        company_name=company.name if company else None,
+        category_ids=resolved_category_ids,
+        category_names=resolved_category_names,
+        recurring_task_id=recurring_task_id,
+    )
+    await task.insert()
+
+    await ActivityLog(
+        user_id=PydanticObjectId(created_by),
+        action="task_created",
+        task_id=task.id,
+        details=f"Work '{work_description[:50]}...' assigned to {assigned_user.name if assigned_user else 'Unknown'}",
+    ).insert()
+    
+    # Notify employee if assigned by someone else
+    if str(assigned_to) != str(created_by):
+        await Notification(
+            user_id=PydanticObjectId(assigned_to),
+            sender_id=PydanticObjectId(created_by),
+            title="New Task Assigned",
+            message=f"You have been assigned a new task: {work_description[:100]}",
+            type="task_assigned"
+        ).insert()
+
+    return task
+
+
+async def get_tasks(
+    current_user: User,
+    user_id: Optional[str] = None,
+    status: Optional[str] = None,
+    priority: Optional[str] = None,
+) -> List[Task]:
+    """Get tasks with strict hierarchical role-based filtering."""
+    from app.models.user import UserRole
+    from app.services import user_service
+
+    query = {}
+
+    if current_user.role == UserRole.SUPER_ADMIN:
+        if user_id:
+            query["assigned_to"] = PydanticObjectId(user_id)
+    elif current_user.role == UserRole.ADMIN:
+        from app.models.company import Company
+        companies = await Company.find({"$or": [{"owner_id": current_user.id}, {"_id": current_user.company_id}]}).to_list()
+        co_ids = [c.id for c in companies]
+        query["company_id"] = {"$in": co_ids}
+        if user_id:
+            query["assigned_to"] = PydanticObjectId(user_id)
+    elif current_user.role == UserRole.MANAGER:
+        subordinates = await user_service.get_all_employees(current_user)
+        subordinate_ids = {emp.id for emp in subordinates}
+        if user_id:
+            target_uid = PydanticObjectId(user_id)
+            if target_uid != current_user.id and target_uid not in subordinate_ids:
+                return []
+            query["assigned_to"] = target_uid
+        else:
+            query["$or"] = [
+                {"assigned_to": {"$in": list(subordinate_ids) + [current_user.id]}},
+                {"created_by": current_user.id}
+            ]
+    elif current_user.role == UserRole.ASSISTANT_MANAGER:
+        subordinates = await user_service.get_all_employees(current_user)
+        subordinate_ids = {emp.id for emp in subordinates}
+        if user_id:
+            target_uid = PydanticObjectId(user_id)
+            if target_uid != current_user.id and target_uid not in subordinate_ids:
+                return []
+            query["assigned_to"] = target_uid
+        else:
+            query["$or"] = [
+                {"assigned_to": {"$in": list(subordinate_ids) + [current_user.id]}},
+                {"created_by": current_user.id}
+            ]
+    else:  # EMPLOYEE
+        query["assigned_to"] = current_user.id
+
+    if status:
+        query["status"] = status
+
+    if priority:
+        query["priority"] = priority
+
+    # Auto-mark overdue tasks before fetching
+    now = datetime.utcnow()
+    overdue_query = query.copy()
+    overdue_query["status"] = {"$in": [TaskStatus.PENDING, TaskStatus.IN_PROGRESS]}
+    overdue_query["deadline"] = {"$lt": now}
+    await Task.find(overdue_query).update({"$set": {"status": TaskStatus.OVERDUE, "updated_at": now}})
+
+    tasks = await Task.find(query).sort("-created_at").to_list()
+
+    return tasks
+
+
+async def get_task_by_id(task_id: str) -> Optional[Task]:
+    """Get a specific task by ID."""
+    return await Task.get(PydanticObjectId(task_id))
+
+
+async def update_task(task_id: str, user_id: str, is_admin: bool, **kwargs) -> Optional[Task]:
+    """Update a task. Handles status changes, remarks, and reward logic."""
+    task = await Task.get(PydanticObjectId(task_id))
+    if not task:
+        return None
+
+    # Non-admin can only update their own tasks
+    if not is_admin and str(task.assigned_to) != user_id:
+        raise PermissionError("Cannot update tasks assigned to other users")
+
+    # Handle remarks separately — they are appended, not replaced
+    remark_text = kwargs.pop("remarks", None)
+
+    # Restrict fields for non-admin (management)
+    if not is_admin:
+        if task.created_by == task.assigned_to:
+            allowed_fields = {"status", "work_description"}
+        else:
+            allowed_fields = {"status"}
+        kwargs = {k: v for k, v in kwargs.items() if k in allowed_fields}
+
+    update_data = {}
+    for key, value in kwargs.items():
+        if value is not None:
+            if key == "status":
+                update_data["status"] = TaskStatus(value)
+            elif key == "priority":
+                update_data["priority"] = TaskPriority(value)
+            elif key == "assigned_to":
+                update_data["assigned_to"] = PydanticObjectId(value)
+                user = await User.get(PydanticObjectId(value))
+                if user:
+                    update_data["assigned_to_name"] = user.name
+            elif key == "company_id":
+                update_data["company_id"] = PydanticObjectId(value)
+                company = await Company.get(PydanticObjectId(value))
+                update_data["company_name"] = company.name if company else "Personal / Internal"
+            elif key == "category_ids":
+                resolved_ids = []
+                resolved_names = []
+                for cid in value:
+                    cat = await Category.get(PydanticObjectId(cid))
+                    if cat:
+                        resolved_ids.append(cat.id)
+                        resolved_names.append(cat.name)
+                update_data["category_ids"] = resolved_ids
+                update_data["category_names"] = resolved_names
+            elif key == "complexity":
+                update_data["complexity"] = value
+            elif key == "quality_multiplier":
+                update_data["quality_multiplier"] = float(value)
+            else:
+                update_data[key] = value
+
+    # Append remark if provided
+    if remark_text:
+        user = await User.get(PydanticObjectId(user_id))
+        new_remark = {
+            "user_id": user_id,
+            "user_name": user.name if user else "Unknown",
+            "text": remark_text,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+        }
+        current_remarks = task.remarks or []
+        current_remarks.append(new_remark)
+        update_data["remarks"] = current_remarks
+
+    # Handle completion
+    new_status = update_data.get("status")
+    if new_status == TaskStatus.COMPLETED and task.status != TaskStatus.COMPLETED:
+        now = datetime.utcnow()
+        update_data["completed_at"] = now
+        # If past deadline, set status to COMPLETED_LATE
+        if task.deadline < now:
+            update_data["status"] = TaskStatus.COMPLETED_LATE
+
+    # Keep track of original status before update
+    original_status = task.status
+
+    update_data["updated_at"] = datetime.utcnow()
+    await task.set(update_data)
+
+    # Reload the task
+    task = await Task.get(PydanticObjectId(task_id))
+
+    # Check for reward if task was just completed (handles both on-time and late completions, late penalty computed dynamically)
+    final_status = task.status
+    if final_status in [TaskStatus.COMPLETED, TaskStatus.COMPLETED_LATE] and original_status not in [TaskStatus.COMPLETED, TaskStatus.COMPLETED_LATE]:
+        await check_and_award_reward(task)
+
+
+        await ActivityLog(
+            user_id=task.assigned_to,
+            action="task_completed",
+            task_id=task.id,
+            details=f"Work '{task.work_description[:50]}...' completed ({final_status})",
+        ).insert()
+
+        # Notify creator if completed by employee
+        if task.created_by != task.assigned_to:
+            await Notification(
+                user_id=task.created_by,
+                sender_id=task.assigned_to,
+                title="Task Completed",
+                message=f"{task.assigned_to_name} completed the task: {task.work_description[:100]}",
+                type="task_completed"
+            ).insert()
+
+    return task
+
+
+async def delete_task(task_id: str) -> bool:
+    """Delete a task."""
+    task = await Task.get(PydanticObjectId(task_id))
+    if not task:
+        return False
+    await task.delete()
+    return True
+
+
+async def get_task_counts(user_id: Optional[str] = None, company_ids: Optional[List[PydanticObjectId]] = None):
+    """Get task count summary using a single aggregation pipeline."""
+    base_query = {}
+    if user_id:
+        base_query["assigned_to"] = PydanticObjectId(user_id)
+    elif company_ids:
+        base_query["company_id"] = {"$in": company_ids}
+
+    # Auto-update overdue tasks first (this still requires an update_many or individual updates)
+    now = datetime.utcnow()
+    # Use find().set() for batch update if supported, or loop for simple logic.
+    # Beanie supports update_many:
+    await Task.find(
+        {**base_query, "status": {"$in": [TaskStatus.PENDING, TaskStatus.IN_PROGRESS]}, "deadline": {"$lt": now}}
+    ).update({"$set": {"status": TaskStatus.OVERDUE, "updated_at": now}})
+
+    # Single aggregation for all counts
+    pipeline = [
+        {"$match": base_query},
+        {"$group": {"_id": "$status", "count": {"$sum": 1}}},
+    ]
+    
+    aggregation_results = await Task.aggregate(pipeline).to_list()
+    
+    # Initialize defaults
+    counts = {
+        "total": 0,
+        "completed": 0,
+        "completed_late": 0,
+        "pending": 0,
+        "in_progress": 0,
+        "overdue": 0,
+    }
+    
+    for res in aggregation_results:
+        status = res["_id"]
+        count = res["count"]
+        if status in counts:
+            counts[status] = count
+        counts["total"] += count
+
+    return counts
